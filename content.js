@@ -28436,8 +28436,8 @@ const DEFAULT_SETTINGS = {
 };
 
 // ─── ELO weight tables ────────────────────────────────────────────────────────
-function getEloWeights(elo, mode) {
-  if (mode === 'rage') return [1.0, 0.0, 0.0];
+function getEloWeights(elo, mode, recovery = false) {
+  if (mode === 'rage') return [0.97, 0.03, 0.0];
   if (mode === 'manual') return [0.33, 0.33, 0.34];
 
   let w1, w2, w3;
@@ -28449,7 +28449,7 @@ function getEloWeights(elo, mode) {
   else                  { w1 = 0.50; w2 = 0.33; w3 = 0.17; }
 
   if (mode === 'semi') {
-    w1 = Math.min(w1 + 0.10, 1.0);
+    w1 = Math.min(w1 + (recovery ? 0.18 : 0.10), 1.0);
     const rem = 1 - w1;
     if (rem > 0 && (w2 + w3) > 0) {
       const ratio = w2 / (w2 + w3);
@@ -28479,7 +28479,10 @@ function pickMoveIndex(weights) {
 
 // ─── Log-normal timing ────────────────────────────────────────────────────────
 function getThinkTime(moveNumber, clockRemainingMs, mode, timeMultiplier = 1.0) {
-  if (mode === 'rage') return 300 + Math.random() * 400;
+  if (mode === 'rage') {
+    if (Math.random() < 0.15) return 80 + Math.random() * 120;  // occasional premove 80–200ms
+    return 150 + Math.random() * 750;                             // 150–900ms
+  }
 
   const isBullet = timeMultiplier <= 0.35; // bullet preset = 0.3
 
@@ -28514,7 +28517,10 @@ function getThinkTime(moveNumber, clockRemainingMs, mode, timeMultiplier = 1.0) 
   const ms = Math.round(Math.exp(mu + sigma * z));
   const minMs = isBullet ? 100 : 500;
   const maxMs = isBullet ? 3000 : 60_000;
-  return Math.max(minMs, Math.min(ms, maxMs)) * (isBullet ? 1.0 : timeMultiplier);
+  const fatigueBonus = (mode === 'legit' || mode === 'semi') && moveNumber > 25
+    ? 1.0 + 0.10 + Math.random() * 0.05
+    : 1.0;
+  return Math.max(minMs, Math.min(ms * fatigueBonus, maxMs)) * (isBullet ? 1.0 : timeMultiplier);
 }
 
 // ─── Blunder tracker ──────────────────────────────────────────────────────────
@@ -28691,7 +28697,7 @@ function formatScore(score) {
 
 // ─── Overlay renderer ─────────────────────────────────────────────────────────
 class OverlayRenderer {
-  constructor() { this.svg = null; this.boardEl = null; }
+  constructor() { this.svg = null; this.boardEl = null; this._host = null; this._shadow = null; this._mids = {}; }
 
   static COLORS = {
     best:    { stroke: '#312e81', fill: '#312e81', opacity: 0.92 },
@@ -28704,17 +28710,24 @@ class OverlayRenderer {
   mount(boardEl) {
     this.boardEl = boardEl;
     this.removeSvg();
+    const host = document.createElement('div');
+    host.style.cssText = 'position:absolute;top:0;left:0;width:100%;height:100%;pointer-events:none;z-index:9999;overflow:visible;';
+    this._shadow = host.attachShadow({ mode: 'closed' });
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    svg.id = 'chessx-overlay';
-    svg.style.cssText = `position:absolute;top:0;left:0;width:100%;height:100%;pointer-events:none;z-index:9999;overflow:visible;`;
+    svg.style.cssText = 'width:100%;height:100%;overflow:visible;';
     const defs = document.createElementNS('http://www.w3.org/2000/svg', 'defs');
-    ['best', 'elo', 'weak', 'blunder', 'book'].forEach(name => {
-      defs.appendChild(this._makeMarker(`chessx-arrow-${name}`, OverlayRenderer.COLORS[name].stroke));
+    this._mids = {};
+    ['best', 'elo', 'weak', 'blunder', 'book'].forEach((name, i) => {
+      const mid = `_m${i + 1}`;
+      this._mids[name] = mid;
+      defs.appendChild(this._makeMarker(mid, OverlayRenderer.COLORS[name].stroke));
     });
     svg.appendChild(defs);
+    this._shadow.appendChild(svg);
     if (window.getComputedStyle(boardEl).position === 'static') boardEl.style.position = 'relative';
-    boardEl.appendChild(svg);
+    boardEl.appendChild(host);
     this.svg = svg;
+    this._host = host;
   }
 
   _makeMarker(id, color) {
@@ -28733,8 +28746,7 @@ class OverlayRenderer {
   }
 
   removeSvg() {
-    const old = document.getElementById('chessx-overlay');
-    if (old) old.remove();
+    if (this._host) { this._host.remove(); this._host = null; }
     this.svg = null;
   }
 
@@ -28793,7 +28805,7 @@ class OverlayRenderer {
       line.setAttribute('stroke', C.stroke);
       line.setAttribute('stroke-width', sq * width);
       line.setAttribute('stroke-opacity', C.opacity);
-      line.setAttribute('marker-end', `url(#chessx-arrow-${key})`);
+      line.setAttribute('marker-end', `url(#${this._mids[key]})`);
       this.svg.appendChild(line);
 
       const mx = (x1 * 0.4 + x2 * 0.6), my = (y1 * 0.4 + y2 * 0.6);
@@ -28860,53 +28872,54 @@ class OverlayRenderer {
 
 // ─── Info panel ───────────────────────────────────────────────────────────────
 class InfoPanel {
-  constructor() { this.el = null; this._keyHandler = null; }
+  constructor() { this.el = null; this._keyHandler = null; this._shadow = null; }
 
   mount() {
     this.remove();
-    const panel = document.createElement('div');
-    panel.id = 'chessx-panel';
-    panel.style.cssText = `
-      position:fixed;top:80px;right:16px;width:220px;
-      background:rgba(18,18,20,0.92);color:#e2e8f0;
-      border:1px solid #334155;border-radius:10px;
-      padding:12px 14px;font-family:'Segoe UI',system-ui,sans-serif;
-      font-size:12px;z-index:999999;box-shadow:0 4px 24px rgba(0,0,0,0.5);
-      user-select:none;line-height:1.6;
+    const host = document.createElement('div');
+    const shadow = host.attachShadow({ mode: 'closed' });
+    this._shadow = shadow;
+
+    const style = document.createElement('style');
+    style.textContent = `
+      #_p {
+        position:fixed;top:80px;right:16px;width:220px;
+        background:rgba(18,18,20,0.92);color:#e2e8f0;
+        border:1px solid #334155;border-radius:10px;
+        padding:12px 14px;font-family:'Segoe UI',system-ui,sans-serif;
+        font-size:12px;z-index:999999;box-shadow:0 4px 24px rgba(0,0,0,0.5);
+        user-select:none;line-height:1.6;
+      }
+      @keyframes _pulse { 0%,100%{opacity:1;transform:scale(1)} 50%{opacity:0.75;transform:scale(1.03)} }
+      ._playnow { animation:_pulse 0.75s ease-in-out infinite; }
     `;
+    const panel = document.createElement('div');
+    panel.id = '_p';
     panel.innerHTML = `
       <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
         <span style="font-size:13px;font-weight:700;color:#818cf8">ChessX</span>
-        <span id="chessx-status" style="font-size:10px;color:#64748b">başlatılıyor…</span>
+        <span id="_st" style="font-size:10px;color:#64748b">başlatılıyor…</span>
       </div>
-      <div id="chessx-info" style="color:#94a3b8">oyun bekleniyor…</div>
+      <div id="_nf" style="color:#94a3b8">oyun bekleniyor…</div>
       <div style="margin-top:8px;font-size:9px;color:#1e293b;text-align:right">\ gizle/göster</div>
     `;
-    document.body.appendChild(panel);
-    this.el = panel;
-
-    if (!document.getElementById('chessx-anim')) {
-      const style = document.createElement('style');
-      style.id = 'chessx-anim';
-      style.textContent = `
-        @keyframes chessx-pulse { 0%,100%{opacity:1;transform:scale(1)} 50%{opacity:0.75;transform:scale(1.03)} }
-        .chessx-playnow { animation:chessx-pulse 0.75s ease-in-out infinite; }
-      `;
-      document.head.appendChild(style);
-    }
+    shadow.appendChild(style);
+    shadow.appendChild(panel);
+    document.body.appendChild(host);
+    this.el = host;
 
     this._keyHandler = (e) => {
       if ((e.key === '\\' || e.code === 'Backslash') && this.el) {
-        this.el.style.display = this.el.style.display === 'none' ? 'block' : 'none';
+        this.el.style.display = this.el.style.display === 'none' ? '' : 'none';
       }
     };
     document.addEventListener('keydown', this._keyHandler);
   }
 
   update(data) {
-    if (!this.el) return;
-    const status = this.el.querySelector('#chessx-status');
-    const info   = this.el.querySelector('#chessx-info');
+    if (!this._shadow) return;
+    const status = this._shadow.querySelector('#_st');
+    const info   = this._shadow.querySelector('#_nf');
     if (status) status.textContent = data.status || '';
     if (info)   info.innerHTML     = data.html   || '';
   }
@@ -28916,9 +28929,8 @@ class InfoPanel {
       document.removeEventListener('keydown', this._keyHandler);
       this._keyHandler = null;
     }
-    const old = document.getElementById('chessx-panel');
-    if (old) old.remove();
-    this.el = null;
+    if (this.el) { this.el.remove(); this.el = null; }
+    this._shadow = null;
   }
 }
 
@@ -28942,7 +28954,6 @@ class EngineWrapper {
     this.port = chrome.runtime.connect({ name: 'chessx' });
     this.port.onMessage.addListener((line) => this._handleLine(line));
     this.port.onDisconnect.addListener(() => {
-      console.warn('[ChessX] Engine port disconnected — reconnecting in 500ms');
       this.port         = null;
       this.ready        = false;
       this.isSearching  = false;
@@ -29082,6 +29093,7 @@ class ChessX {
     this.playNowTimer = null;
     this.showPlayNow  = false;
     this.soundPlayed  = false;
+    this.recoveryMovesLeft = 0;
   }
 
   async loadSettings() {
@@ -29258,7 +29270,8 @@ class ChessX {
 
   _onEngineResult(moves) {
     this.bestMoves = moves;
-    const weights  = getEloWeights(this.settings.engineElo || 3200, this.settings.mode);
+    if (this.recoveryMovesLeft > 0) this.recoveryMovesLeft--;
+    const weights  = getEloWeights(this.settings.engineElo || 3200, this.settings.mode, this.recoveryMovesLeft > 0);
     this.isBlunder = this.blunders.shouldBlunder(this.settings.mode);
 
     if (this.isBlunder && moves.length > 1) {
@@ -29273,6 +29286,16 @@ class ChessX {
       this.eloMove = moves[pickMoveIndex(norm)];
     }
     this.blunders.recordMove(this.isBlunder);
+
+    // Semi recovery: if played move is significantly worse than best, next 2 moves prioritize best
+    if (this.settings.mode === 'semi') {
+      const best = moves[0];
+      const played = this.eloMove;
+      if (best && played && best.score !== undefined && played.score !== undefined &&
+          (best.score - played.score) > 1.0) {
+        this.recoveryMovesLeft = 2;
+      }
+    }
 
     if (this.settings.mode === 'rage') {
       this.weakMove = moves[2] || moves[1] || moves[0];
@@ -29312,7 +29335,7 @@ class ChessX {
     const sc = (move) => move?.score !== undefined ? ` <span style="color:#64748b;font-size:10px">${formatScore(move.score * scoreDir)}</span>` : '';
 
     const playNowBanner = this.showPlayNow ? `
-      <div class="chessx-playnow" style="
+      <div class="_playnow" style="
         background:#14532d;border:1px solid #22c55e;border-radius:6px;
         padding:6px 10px;margin-bottom:8px;text-align:center;
         font-size:15px;font-weight:800;color:#4ade80;letter-spacing:1.5px;
@@ -29354,6 +29377,7 @@ class ChessX {
     this.thinkMs      = 0;
     this.moveCount    = 0;
     this.openingPhase = true;
+    this.recoveryMovesLeft = 0;
     if (this.settings.mode === 'legit' || this.settings.mode === 'semi') {
       this.blunders.reset(this.settings.blunderCount ?? 3);
     }
