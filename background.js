@@ -22,7 +22,7 @@ async function ensureOffscreen() {
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name === 'chessx') {
     contentPorts.push(port);
-    ensureOffscreen().catch((e) => console.error('[ChessX bg] offscreen create failed:', e));
+    ensureOffscreen().catch(() => {});
 
     port.onMessage.addListener((cmd) => {
       if (offscreenPort) offscreenPort.postMessage(cmd);

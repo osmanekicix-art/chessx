@@ -28711,10 +28711,10 @@ class OverlayRenderer {
     this.boardEl = boardEl;
     this.removeSvg();
     const host = document.createElement('div');
-    host.style.cssText = 'position:absolute;top:0;left:0;width:100%;height:100%;pointer-events:none;z-index:9999;overflow:visible;';
+    host.style.cssText = 'position:fixed;top:0;left:0;pointer-events:none;z-index:2147483647;overflow:visible;';
     this._shadow = host.attachShadow({ mode: 'closed' });
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    svg.style.cssText = 'width:100%;height:100%;overflow:visible;';
+    svg.style.cssText = 'position:absolute;top:0;left:0;width:100%;height:100%;overflow:visible;';
     const defs = document.createElementNS('http://www.w3.org/2000/svg', 'defs');
     this._mids = {};
     ['best', 'elo', 'weak', 'blunder', 'book'].forEach((name, i) => {
@@ -28724,10 +28724,19 @@ class OverlayRenderer {
     });
     svg.appendChild(defs);
     this._shadow.appendChild(svg);
-    if (window.getComputedStyle(boardEl).position === 'static') boardEl.style.position = 'relative';
-    boardEl.appendChild(host);
+    document.body.appendChild(host);
     this.svg = svg;
     this._host = host;
+    this._syncPos();
+  }
+
+  _syncPos() {
+    if (!this._host || !this.boardEl) return;
+    const r = this.boardEl.getBoundingClientRect();
+    this._host.style.left   = `${r.left}px`;
+    this._host.style.top    = `${r.top}px`;
+    this._host.style.width  = `${r.width}px`;
+    this._host.style.height = `${r.height}px`;
   }
 
   _makeMarker(id, color) {
@@ -28752,6 +28761,7 @@ class OverlayRenderer {
 
   render({ bestMove, eloMove, weakMove, isFlipped, isBlunder = false, isBook = false, mode = 'legit' }) {
     if (!this.svg || !this.boardEl) return;
+    this._syncPos();
     while (this.svg.lastChild && this.svg.lastChild.tagName !== 'defs') this.svg.removeChild(this.svg.lastChild);
 
     const rect = this.boardEl.getBoundingClientRect();
@@ -28958,7 +28968,7 @@ class EngineWrapper {
       this.ready        = false;
       this.isSearching  = false;
       this.phase        = null;
-      setTimeout(() => this.init(), 500);
+      setTimeout(() => this.init(), 460 + Math.floor(Math.random() * 100));
     });
   }
 
@@ -29094,6 +29104,7 @@ class ChessX {
     this.showPlayNow  = false;
     this.soundPlayed  = false;
     this.recoveryMovesLeft = 0;
+    this._tcDetectCount    = 0;
   }
 
   async loadSettings() {
@@ -29129,8 +29140,12 @@ class ChessX {
   }
 
   _startPolling() {
-    if (this.pollId) clearInterval(this.pollId);
-    this.pollId = setInterval(() => this._tick(), 400);
+    if (this.pollId) { clearTimeout(this.pollId); this.pollId = null; }
+    const tick = () => {
+      this._tick();
+      this.pollId = setTimeout(tick, 388 + Math.floor(Math.random() * 28));
+    };
+    this.pollId = setTimeout(tick, 388 + Math.floor(Math.random() * 28));
   }
 
   // Weighted random pick from opening book entries
@@ -29156,13 +29171,52 @@ class ChessX {
     } catch (e) {}
   }
 
+  detectTimePreset() {
+    const tcTexts = new Set();
+    const sels = [
+      '[class*="timegame"]','[class*="time-game"]','[class*="TimeGame"]',
+      '[class*="time-class"]','[class*="timeclass"]','[class*="TimeClass"]',
+      '[data-cy*="time"]','[class*="game-info"] [class*="time"]',
+    ];
+    for (const s of sels) {
+      try { document.querySelectorAll(s).forEach(el => tcTexts.add(el.textContent.trim())); } catch (_) {}
+    }
+    tcTexts.add(location.href);
+    for (const text of tcTexts) {
+      const m = text.match(/\b(\d{1,2})\s*[|+]\s*(\d{1,2})\b/);
+      if (!m) continue;
+      const base = parseInt(m[1]), inc = parseInt(m[2]);
+      if (base > 10 || base < 1) continue;
+      if (base === 1 && inc === 0) return '1+0';
+      if (base === 1 && inc === 1) return '1+1';
+      if (base === 2)              return '2+1';
+      if (base === 3 && inc === 0) return '3+0';
+      if (base === 3)              return '3+2';
+      if (base <= 1)               return '1+0';
+      if (base <= 2)               return '2+1';
+      if (base <= 5)               return inc > 0 ? '3+2' : '3+0';
+    }
+    return null;
+  }
+
   _tick() {
     if (!this.settings.enabled) return;
     this._mountOverlay();
     if (!this.settings.timePreset) {
-      this.overlay.clear();
-      this.panel.update({ status: '⚠ zaman?', html: `<b style="color:#fbbf24">Zaman kontrolü seçilmedi.</b><br>Popup'tan seç:<br><b>1+0 · 1+1 · 2+1 · 3+0 · 3+2</b>` });
-      return;
+      this._tcDetectCount++;
+      const detected = this.detectTimePreset();
+      if (detected) {
+        this.settings.timePreset = detected;
+        this._tcDetectCount = 0;
+        chrome.runtime.sendMessage({ type: 'SET_SETTINGS', settings: this.settings });
+      } else if (this._tcDetectCount < 25) {
+        this.panel.update({ status: '⌛', html: 'Zaman kontrolü bekleniyor…' });
+        return;
+      } else {
+        this.overlay.clear();
+        this.panel.update({ status: '⚠ zaman?', html: `<b style="color:#fbbf24">Zaman kontrolü seçilmedi.</b><br>Popup'tan seç:<br><b>1+0 · 1+1 · 2+1 · 3+0 · 3+2</b>` });
+        return;
+      }
     }
 
     const fen = this.boardReader.buildFen();
@@ -29342,6 +29396,20 @@ class ChessX {
       ">▶ ŞİMDİ OYNA</div>
     ` : '';
 
+    // Eval bar — white perspective
+    const rawSc = best?.score;
+    const whiteSc = rawSc !== undefined ? rawSc * scoreDir : undefined;
+    const wPct = whiteSc !== undefined
+      ? Math.round(Math.max(2, Math.min(98, 1 / (1 + Math.exp(-0.00368208 * whiteSc * 100)) * 100)))
+      : 50;
+    const barCol = wPct > 58 ? '#4ade80' : wPct < 42 ? '#f87171' : '#818cf8';
+    const evalBar = `<div style="margin:4px 0 2px;display:flex;align-items:center;gap:5px">
+      <div style="flex:1;height:4px;background:#1e293b;border-radius:2px;overflow:hidden">
+        <div style="height:100%;width:${wPct}%;background:${barCol};transition:width 0.35s"></div>
+      </div>
+      <span style="font-size:9px;color:#64748b;min-width:30px;text-align:right">${whiteSc !== undefined ? formatScore(whiteSc) : '—'} · ${wPct}%</span>
+    </div>`;
+
     const bookLine = this.isBook
       ? `${this.currentOpening ? `<span style="color:#67e8f9;font-size:10px">📖 ${this.currentOpening}</span><br>` : ''}<span style="color:#67e8f9">●</span> Kitap: <b style="color:#67e8f9">${elo ? elo.from+'→'+elo.to : '…'}</b>`
       : `
@@ -29354,6 +29422,7 @@ class ChessX {
       status: this.showPlayNow ? '▶ oyna!' : (this.isBook ? 'book' : (weak ? 'ready' : 'weak…')),
       html: `
         ${playNowBanner}
+        ${evalBar}
         Mod: <b>${this.settings.mode}</b> · Renk: <b>${this.myColor === 'white' ? 'Beyaz' : 'Siyah'}</b><br>
         Think: <b>${(this.thinkMs/1000).toFixed(1)}s</b> · Opp: <b>${this.opponentElo}</b><br>
         ${bookLine}
@@ -29378,6 +29447,7 @@ class ChessX {
     this.moveCount    = 0;
     this.openingPhase = true;
     this.recoveryMovesLeft = 0;
+    this._tcDetectCount    = 0;
     if (this.settings.mode === 'legit' || this.settings.mode === 'semi') {
       this.blunders.reset(this.settings.blunderCount ?? 3);
     }
@@ -29386,7 +29456,7 @@ class ChessX {
   }
 
   stop() {
-    if (this.pollId) { clearInterval(this.pollId); this.pollId = null; }
+    if (this.pollId) { clearTimeout(this.pollId); this.pollId = null; }
     this.engine.stop();
     this.overlay.removeSvg();
     this.panel.remove();
@@ -29403,25 +29473,21 @@ function bootstrap() {
   instance.start();
 }
 
-function waitForBoard(cb, maxTries = 20) {
-  let tries = 0;
-  const id = setInterval(() => {
-    tries++;
-    if (document.querySelector('chess-board, wc-chess-board') || tries > maxTries) {
-      clearInterval(id); cb();
+function waitForBoard(cb) {
+  if (document.querySelector('chess-board, wc-chess-board')) { cb(); return; }
+  const mo = new MutationObserver(() => {
+    if (document.querySelector('chess-board, wc-chess-board')) {
+      mo.disconnect(); cb();
     }
-  }, 500);
+  });
+  mo.observe(document.documentElement, { childList: true, subtree: true });
+  // Fallback: give up after 15s and try anyway
+  setTimeout(() => { mo.disconnect(); cb(); }, 15000);
 }
 
 waitForBoard(bootstrap);
 
-let lastPath = location.pathname;
-setInterval(() => {
-  if (location.pathname !== lastPath) {
-    lastPath = location.pathname;
-    setTimeout(() => waitForBoard(bootstrap), 1000);
-  }
-  // Reset opening phase when a new game starts (rematch without navigation)
+function checkNewGame() {
   if (instance && instance.moveCount > 0) {
     const fen = instance.boardReader.buildFen();
     const isStartPos = fen && fen.startsWith('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR');
@@ -29441,4 +29507,18 @@ setInterval(() => {
       }
     }
   }
-}, 1000);
+}
+
+// SPA navigation detection — jittered setTimeout chain, no fixed interval
+let lastPath = location.pathname;
+(function navWatch() {
+  const delay = 940 + Math.floor(Math.random() * 120);
+  setTimeout(() => {
+    if (location.pathname !== lastPath) {
+      lastPath = location.pathname;
+      setTimeout(() => waitForBoard(bootstrap), 800 + Math.floor(Math.random() * 400));
+    }
+    checkNewGame();
+    navWatch();
+  }, delay);
+})();

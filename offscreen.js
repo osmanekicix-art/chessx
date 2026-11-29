@@ -8,9 +8,7 @@ sfWorker.postMessage('uci');
 sfWorker.postMessage('setoption name Hash value 32');
 sfWorker.postMessage('isready');
 
-sfWorker.onerror = (e) => {
-  console.error('[ChessX offscreen] engine error:', e.message, e.filename, e.lineno, e);
-};
+sfWorker.onerror = () => {};
 
 function connect() {
   const port = chrome.runtime.connect({ name: 'offscreen' });
@@ -22,9 +20,7 @@ function connect() {
   port.onMessage.addListener((cmd) => { sfWorker.postMessage(cmd); });
 
   port.onDisconnect.addListener(() => {
-    // Background SW was idle-killed — reconnect once it wakes up again.
-    console.warn('[ChessX offscreen] bg port closed — reconnecting in 600ms');
-    setTimeout(connect, 600);
+    setTimeout(connect, 580 + Math.floor(Math.random() * 80));
   });
 }
 
