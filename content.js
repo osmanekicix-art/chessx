@@ -28767,7 +28767,7 @@ class OverlayRenderer {
     const rect = this.boardEl.getBoundingClientRect();
     const sq   = rect.width / 8;
 
-    // Mode-based arrow selection — never more than 2 arrows at once
+    // Mode-based arrow selection
     let layers;
     if (isBook) {
       layers = [
@@ -28778,16 +28778,24 @@ class OverlayRenderer {
         { move: bestMove, key: 'best', width: 0.13, label: '1' },
       ];
     } else if (mode === 'manual') {
+      // Always 3: best + elo pick + -200 ELO
       layers = [
         { move: weakMove, key: 'weak',                          width: 0.09, label: '±' },
         { move: bestMove, key: 'best',                          width: 0.11, label: '1' },
         { move: eloMove,  key: isBlunder ? 'blunder' : 'elo',  width: 0.13, label: isBlunder ? '!' : '→' },
       ];
-    } else {
-      // legit / semi: best (thin) + elo pick (thick)
+    } else if (mode === 'semi') {
+      // Always 2: best + elo pick
       layers = [
         { move: bestMove, key: 'best',                         width: 0.09, label: '1' },
         { move: eloMove,  key: isBlunder ? 'blunder' : 'elo', width: 0.13, label: isBlunder ? '!' : '→' },
+      ];
+    } else {
+      // legit: always 3: best + elo pick + -200 ELO
+      layers = [
+        { move: weakMove, key: 'weak',                          width: 0.09, label: '±' },
+        { move: bestMove, key: 'best',                          width: 0.11, label: '1' },
+        { move: eloMove,  key: isBlunder ? 'blunder' : 'elo',  width: 0.13, label: isBlunder ? '!' : '→' },
       ];
     }
 
@@ -28833,13 +28841,14 @@ class OverlayRenderer {
       ? [{ color: '#06b6d4', label: 'Kitap hamlesi' }]
       : mode === 'rage'
         ? [{ color: '#312e81', label: 'En iyi hamle' }]
-        : mode === 'manual'
+        : mode === 'semi'
           ? [
               { color: '#312e81', label: 'En iyi' },
-              { color: '#22c55e', label: 'ELO seçimi' },
-              { color: '#f97316', label: '-200 ELO' },
+              { color: isBlunder ? '#ef4444' : '#22c55e', label: isBlunder ? 'Blunder!' : 'ELO seçimi' },
             ]
           : [
+              // manual / legit: 3 arrows
+              { color: '#f97316', label: '-200 ELO' },
               { color: '#312e81', label: 'En iyi' },
               { color: isBlunder ? '#ef4444' : '#22c55e', label: isBlunder ? 'Blunder!' : 'ELO seçimi' },
             ];
@@ -29280,8 +29289,8 @@ class ChessX {
         this._renderAll();
         return;
       } else {
-        this.openingPhase = false;
         this.isBook = false;
+        // openingPhase stays true — keep checking book on future moves up to move 40
       }
     } else {
       this.isBook = false;
@@ -29351,16 +29360,52 @@ class ChessX {
       }
     }
 
-    if (this.settings.mode === 'rage') {
+    const mode = this.settings.mode;
+    if (mode === 'rage') {
       this.weakMove = moves[2] || moves[1] || moves[0];
+    } else if (mode === 'manual') {
+      // Manual always gets 3rd best immediately — no separate weak analysis
+      this.weakMove = this._pickWeakFallback(moves);
+    } else if (mode === 'legit') {
+      // Legit: show 3rd best immediately, then refine with weak engine
+      this.weakMove = this._pickWeakFallback(moves);
+      if (this.pendingFen) this.engine.analyzeWeak(this.pendingFen, Math.max(800, (this.opponentElo || 1500) - 200));
     } else {
+      // semi: 2 arrows only
       this.weakMove = null;
-      if (this.pendingFen) this.engine.analyzeWeak(this.pendingFen, this.opponentElo - 200);
     }
     this._renderAll();
   }
 
-  _onWeakResult(move) { this.weakMove = move; this._renderAll(); }
+  // Pick a fallback weak move: must differ from best AND elo picks
+  _pickWeakFallback(moves) {
+    const bestUci = this.bestMoves[0] ? this.bestMoves[0].from + this.bestMoves[0].to : null;
+    const eloUci  = this.eloMove ? this.eloMove.from + this.eloMove.to : null;
+    for (let i = 2; i < moves.length; i++) {
+      const uci = moves[i].from + moves[i].to;
+      if (uci !== bestUci && uci !== eloUci) return moves[i];
+    }
+    // Fallback: take any move different from best
+    for (let i = 1; i < moves.length; i++) {
+      const uci = moves[i].from + moves[i].to;
+      if (uci !== bestUci && uci !== eloUci) return moves[i];
+    }
+    return moves[moves.length - 1] || moves[0];
+  }
+
+  _onWeakResult(move) {
+    if (!move?.from || !move?.to) return;
+    // Deduplicate: weak must differ from best and elo
+    const bestUci = this.bestMoves[0] ? this.bestMoves[0].from + this.bestMoves[0].to : null;
+    const eloUci  = this.eloMove ? this.eloMove.from + this.eloMove.to : null;
+    const weakUci = move.from + move.to;
+    if (weakUci === bestUci || weakUci === eloUci) {
+      this.weakMove = this._pickWeakFallback(this.bestMoves);
+    } else {
+      this.weakMove = move;
+    }
+    this._renderAll();
+  }
 
   _renderAll() {
     const isFlipped = this.myColor === 'black';
