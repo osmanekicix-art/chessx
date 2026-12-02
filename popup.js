@@ -13,6 +13,7 @@ let settings = {
   enabled:       true,
   blunderCount:  2,
   timePreset:    null,
+  puzzleEnabled: true,
 };
 
 function saveAndBroadcast() {
@@ -25,7 +26,8 @@ function saveAndBroadcast() {
 }
 
 function applyUI() {
-  document.getElementById('enabled-toggle').checked = settings.enabled;
+  document.getElementById('enabled-toggle').checked   = settings.enabled;
+  document.getElementById('puzzle-toggle').checked    = settings.puzzleEnabled !== false;
 
   document.querySelectorAll('.mode-btn').forEach(btn => {
     btn.classList.toggle('active', btn.dataset.mode === settings.mode);
@@ -65,6 +67,11 @@ chrome.runtime.sendMessage({ type: 'GET_SETTINGS' }, (s) => {
 
 document.getElementById('enabled-toggle').addEventListener('change', (e) => {
   settings.enabled = e.target.checked;
+  saveAndBroadcast();
+});
+
+document.getElementById('puzzle-toggle').addEventListener('change', (e) => {
+  settings.puzzleEnabled = e.target.checked;
   saveAndBroadcast();
 });
 

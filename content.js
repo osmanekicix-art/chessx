@@ -30275,6 +30275,7 @@ const DEFAULT_SETTINGS = {
   enabled:       true,
   blunderCount:  2,       // intentional blunders per game (0–5)
   timePreset:    null,    // must be set before engine starts
+  puzzleEnabled: true,    // puzzle assistant on /puzzles/* pages
 };
 
 // ─── ELO weight tables ────────────────────────────────────────────────────────
@@ -30547,6 +30548,7 @@ class OverlayRenderer {
     weak:    { stroke: '#f97316', fill: '#f97316', opacity: 0.80 },
     blunder: { stroke: '#ef4444', fill: '#ef4444', opacity: 0.85 },
     book:    { stroke: '#06b6d4', fill: '#06b6d4', opacity: 0.90 },
+    puzzle:  { stroke: '#a855f7', fill: '#a855f7', opacity: 0.95 },
   };
 
   mount(boardEl) {
@@ -30559,7 +30561,7 @@ class OverlayRenderer {
     svg.style.cssText = 'position:absolute;top:0;left:0;width:100%;height:100%;overflow:visible;';
     const defs = document.createElementNS('http://www.w3.org/2000/svg', 'defs');
     this._mids = {};
-    ['best', 'elo', 'weak', 'blunder', 'book'].forEach((name, i) => {
+    ['best', 'elo', 'weak', 'blunder', 'book', 'puzzle'].forEach((name, i) => {
       const mid = `_m${i + 1}`;
       this._mids[name] = mid;
       defs.appendChild(this._makeMarker(mid, OverlayRenderer.COLORS[name].stroke));
@@ -30632,6 +30634,10 @@ class OverlayRenderer {
         { move: bestMove, key: 'best',                         width: 0.09, label: '1' },
         { move: eloMove,  key: isBlunder ? 'blunder' : 'elo', width: 0.13, label: isBlunder ? '!' : '→' },
       ];
+    } else if (mode === 'puzzle') {
+      layers = [];
+      if (bestMove) layers.push({ move: bestMove, key: 'puzzle', width: 0.13, label: '♟' });
+      if (eloMove)  layers.push({ move: eloMove,  key: 'elo',    width: 0.09, label: '2' });
     } else {
       // legit: always 3: best + elo pick + -200 ELO
       layers = [
@@ -30683,17 +30689,19 @@ class OverlayRenderer {
       ? [{ color: '#06b6d4', label: 'Kitap hamlesi' }]
       : mode === 'rage'
         ? [{ color: '#312e81', label: 'En iyi hamle' }]
-        : mode === 'semi'
-          ? [
-              { color: '#312e81', label: 'En iyi' },
-              { color: isBlunder ? '#ef4444' : '#22c55e', label: isBlunder ? 'Blunder!' : 'ELO seçimi' },
-            ]
-          : [
-              // manual / legit: 3 arrows
-              { color: '#f97316', label: '-200 ELO' },
-              { color: '#312e81', label: 'En iyi' },
-              { color: isBlunder ? '#ef4444' : '#22c55e', label: isBlunder ? 'Blunder!' : 'ELO seçimi' },
-            ];
+        : mode === 'puzzle'
+          ? [{ color: '#a855f7', label: '♟ Bulmaca çözümü' }]
+          : mode === 'semi'
+            ? [
+                { color: '#312e81', label: 'En iyi' },
+                { color: isBlunder ? '#ef4444' : '#22c55e', label: isBlunder ? 'Blunder!' : 'ELO seçimi' },
+              ]
+            : [
+                // manual / legit: 3 arrows
+                { color: '#f97316', label: '-200 ELO' },
+                { color: '#312e81', label: 'En iyi' },
+                { color: isBlunder ? '#ef4444' : '#22c55e', label: isBlunder ? 'Blunder!' : 'ELO seçimi' },
+              ];
 
     const boardPx  = rect.width;
     const legendY  = boardPx + sq * 0.18;
@@ -30733,7 +30741,7 @@ class OverlayRenderer {
 
 // ─── Info panel ───────────────────────────────────────────────────────────────
 class InfoPanel {
-  constructor() { this.el = null; this._keyHandler = null; this._shadow = null; }
+  constructor() { this.el = null; this._keyHandler = null; this._shadow = null; this._clickHandler = null; }
 
   mount() {
     this.remove();
@@ -30782,7 +30790,11 @@ class InfoPanel {
     const status = this._shadow.querySelector('#_st');
     const info   = this._shadow.querySelector('#_nf');
     if (status) status.textContent = data.status || '';
-    if (info)   info.innerHTML     = data.html   || '';
+    if (info) {
+      info.innerHTML = data.html || '';
+      if (this._clickHandler) { info.removeEventListener('click', this._clickHandler); this._clickHandler = null; }
+      if (data.onClick) { this._clickHandler = data.onClick; info.addEventListener('click', this._clickHandler); }
+    }
   }
 
   remove() {
@@ -30804,6 +30816,9 @@ class EngineWrapper {
     this.currentMoves     = [];
     this.onResult         = null;
     this.onWeakResult     = null;
+    this.onPuzzleResult   = null;
+    this._puzzlePv        = null;
+    this._puzzleScore     = null;
     this.isSearching      = false; // true while a 'go' command is active
     this.skipNextBestmove = false; // skip the ONE bestmove emitted by stop() mid-search
   }
@@ -30848,6 +30863,12 @@ class EngineWrapper {
         this._post('setoption name UCI_LimitStrength value false');
         this._post('setoption name MultiPV value 3');
         if (this.onWeakResult) this.onWeakResult(move);
+      } else if (this.phase === 'puzzle') {
+        const pv    = this._puzzlePv;
+        const score = this._puzzleScore;
+        this.phase = null; this._puzzlePv = null; this._puzzleScore = null; this.currentMoves = [];
+        this._post('setoption name MultiPV value 3');
+        if (this.onPuzzleResult && pv) this.onPuzzleResult(pv, score);
       }
       return;
     }
@@ -30864,6 +30885,20 @@ class EngineWrapper {
     } else if (this.phase === 'weak') {
       const pvMatch = line.match(/\bpv (\S+)/);
       if (pvMatch && !this.currentMoves[0]) this.currentMoves[0] = parseUciMove(pvMatch[1]);
+    } else if (this.phase === 'puzzle') {
+      // Capture full PV line from the highest-depth info line
+      const pvMatch = line.match(/\bdepth (\d+).*?score (cp|mate) (-?\d+).*? pv (.+)$/);
+      if (pvMatch) {
+        const depth    = parseInt(pvMatch[1]);
+        const scoreRaw = parseInt(pvMatch[3]);
+        const score    = pvMatch[2] === 'cp' ? scoreRaw / 100 : (scoreRaw > 0 ? 999 : -999);
+        const pvUcis   = pvMatch[4].trim().split(/\s+/).filter(s => /^[a-h][1-8][a-h][1-8][qrbn]?$/.test(s));
+        if (pvUcis.length > 0 && (!this._puzzlePv || depth >= (this._puzzleDepth || 0))) {
+          this._puzzlePv    = pvUcis;
+          this._puzzleScore = score;
+          this._puzzleDepth = depth;
+        }
+      }
     }
   }
 
@@ -30902,6 +30937,17 @@ class EngineWrapper {
     this._post('setoption name MultiPV value 1');
     this._post(`position fen ${fen}`);
     this._post(`go depth ${depth} movetime 3000`);
+    this.isSearching = true;
+  }
+
+  analyzePuzzle(fen, depth = 18) {
+    if (!this.port) return;
+    this.phase = 'puzzle'; this.currentMoves = []; this._puzzlePv = null; this._puzzleScore = null; this._puzzleDepth = 0;
+    this._stopIfSearching();
+    this._post('setoption name UCI_LimitStrength value false');
+    this._post('setoption name MultiPV value 1');
+    this._post(`position fen ${fen}`);
+    this._post(`go depth ${depth} movetime 9000`);
     this.isSearching = true;
   }
 
@@ -31351,13 +31397,252 @@ class ChessX {
   }
 }
 
+// ─── Puzzle helpers ───────────────────────────────────────────────────────────
+
+function parseFenBoard(fenPos) {
+  const rows = fenPos.split('/');
+  const board = Array(64).fill('.');
+  for (let r = 0; r < 8; r++) {
+    let f = 0;
+    for (const ch of rows[r]) {
+      if (ch >= '1' && ch <= '8') { f += parseInt(ch); }
+      else { board[r * 8 + f] = ch; f++; }
+    }
+  }
+  return board; // board[0]=a8, board[7]=h8, board[56]=a1, board[63]=h1
+}
+
+function sqToIdx(sq) {
+  const f = sq.charCodeAt(0) - 97;
+  const r = 8 - parseInt(sq[1]);
+  return r * 8 + f;
+}
+
+// Apply UCI move to board array and return readable notation
+function applyUciReadable(board, uci, isWhite) {
+  if (!uci || uci.length < 4) return uci;
+  const from  = uci.slice(0, 2);
+  const to    = uci.slice(2, 4);
+  const prom  = uci.slice(4).toUpperCase();
+  const fi    = sqToIdx(from);
+  const ti    = sqToIdx(to);
+  const piece = board[fi] || '.';
+  const target= board[ti];
+  const pt    = piece.toUpperCase();
+  const isCap = target !== '.';
+
+  let notation;
+  if (pt === 'P') {
+    notation = isCap ? `${from[0]}x${to}` : to;
+    if (prom) notation += `=${prom}`;
+  } else {
+    notation = `${pt}${isCap ? 'x' : ''}${to}`;
+  }
+
+  // Apply move
+  board[ti]  = prom ? (isWhite ? prom : prom.toLowerCase()) : piece;
+  board[fi]  = '.';
+
+  // Castling: king moves 2 files
+  if (pt === 'K') {
+    const df = to.charCodeAt(0) - from.charCodeAt(0);
+    if (df === 2)  { board[ti - 1] = isWhite ? 'R' : 'r'; board[sqToIdx(isWhite ? 'h1' : 'h8')] = '.'; notation = 'O-O'; }
+    if (df === -2) { board[ti + 1] = isWhite ? 'R' : 'r'; board[sqToIdx(isWhite ? 'a1' : 'a8')] = '.'; notation = 'O-O-O'; }
+  }
+  return notation;
+}
+
+// ─── Puzzle controller ────────────────────────────────────────────────────────
+
+class PuzzleController {
+  constructor() {
+    this.engine      = new EngineWrapper();
+    this.overlay     = new OverlayRenderer();
+    this.panel       = new InfoPanel();
+    this.boardReader = new BoardReader();
+    this.settings    = { ...DEFAULT_SETTINGS };
+    this.lastFen     = null;
+    this.pvLine      = [];
+    this.pvScore     = null;
+    this.revealCount = 1;
+    this.mounted     = false;
+    this.pollId      = null;
+    this.analysisSeq = 0;
+  }
+
+  async start() {
+    await this._loadSettings();
+    if (!this.settings.enabled) return;
+    await this.engine.init();
+    this.panel.mount();
+    this.panel.update({ status: '♟', html: 'Bulmaca analizi başlatılıyor…' });
+    this._mountOverlay();
+    this._startPolling();
+    chrome.runtime.onMessage.addListener((msg) => {
+      if (msg.type === 'SETTINGS_UPDATED') this.settings = { ...DEFAULT_SETTINGS, ...msg.settings };
+    });
+  }
+
+  async _loadSettings() {
+    return new Promise(resolve => {
+      chrome.runtime.sendMessage({ type: 'GET_SETTINGS' }, (s) => {
+        if (s) this.settings = { ...DEFAULT_SETTINGS, ...s };
+        resolve();
+      });
+    });
+  }
+
+  _mountOverlay() {
+    const board = this.boardReader.getBoard();
+    if (board && !this.mounted) { this.overlay.mount(board); this.mounted = true; }
+  }
+
+  _startPolling() {
+    if (this.pollId) { clearTimeout(this.pollId); this.pollId = null; }
+    const tick = () => { this._tick(); this.pollId = setTimeout(tick, 420 + Math.floor(Math.random() * 60)); };
+    this.pollId = setTimeout(tick, 420 + Math.floor(Math.random() * 60));
+  }
+
+  _tick() {
+    if (!this.settings.enabled || !this.settings.puzzleEnabled) return;
+    this._mountOverlay();
+    const fen = this.boardReader.buildFen();
+    if (!fen) return;
+    if (fen !== this.lastFen) {
+      this.lastFen     = fen;
+      this.pvLine      = [];
+      this.pvScore     = null;
+      this.revealCount = 1;
+      this._analyze(fen);
+    }
+    if (this.pvLine.length) this._renderPv();
+  }
+
+  _analyze(fen) {
+    const mySeq = ++this.analysisSeq;
+    this.engine.onPuzzleResult = (pv, score) => {
+      if (this.analysisSeq === mySeq) this._onPuzzleResult(pv, score);
+    };
+    this.panel.update({ status: '♟…', html: '<span style="color:#a855f7">Pozisyon analiz ediliyor…</span>' });
+    this.engine.analyzePuzzle(fen, 18);
+  }
+
+  _onPuzzleResult(pvUcis, score) {
+    this.pvLine  = pvUcis;
+    this.pvScore = score;
+    this._renderPv();
+  }
+
+  _renderPv() {
+    if (!this.pvLine.length) return;
+
+    const fen     = this.lastFen;
+    const fenPos  = fen ? fen.split(' ')[0] : '';
+    const turn    = fen ? fen.split(' ')[1] : 'w';
+    const isWhite = turn === 'w';
+    const isFlipped = this.boardReader.detectMyColor(this.settings.colorOverride) === 'black';
+
+    // Build readable move list
+    const board = parseFenBoard(fenPos);
+    let curWhite = isWhite;
+    let moveNum  = fen ? parseInt(fen.split(' ')[5] || '1') : 1;
+    const fmtMoves = this.pvLine.map((uci, i) => {
+      const readable = applyUciReadable(board, uci, curWhite);
+      const mv = { uci, readable, isWhite: curWhite, moveNum, idx: i };
+      if (!curWhite) moveNum++;
+      curWhite = !curWhite;
+      return mv;
+    });
+
+    // Eval bar
+    const scoreDir  = isWhite ? 1 : -1;
+    const whiteSc   = this.pvScore !== null ? this.pvScore * scoreDir : undefined;
+    const wPct = whiteSc !== undefined
+      ? Math.round(Math.max(2, Math.min(98, 1 / (1 + Math.exp(-0.00368208 * whiteSc * 100)) * 100)))
+      : 50;
+    const barCol = wPct > 58 ? '#4ade80' : wPct < 42 ? '#f87171' : '#a855f7';
+    const evalBar = `<div style="margin:4px 0 6px;display:flex;align-items:center;gap:5px">
+      <div style="flex:1;height:4px;background:#1e293b;border-radius:2px;overflow:hidden">
+        <div style="height:100%;width:${wPct}%;background:${barCol};transition:width 0.35s"></div>
+      </div>
+      <span style="font-size:9px;color:#64748b;min-width:30px;text-align:right">${whiteSc !== undefined ? formatScore(whiteSc) : '—'}</span>
+    </div>`;
+
+    // Move display
+    const visible = fmtMoves.slice(0, this.revealCount);
+    const moveHtml = visible.map((mv) => {
+      const col    = mv.idx === 0 ? '#a855f7' : (mv.idx % 2 === 0 ? '#818cf8' : '#94a3b8');
+      const prefix = mv.idx % 2 === 0 ? `<span style="color:#475569">${mv.moveNum}${mv.isWhite ? '.' : '…'}</span> ` : '';
+      return `<span style="color:${col};font-family:monospace;font-weight:600">${prefix}${mv.readable}</span>`;
+    }).join(' ');
+
+    const canReveal = this.revealCount < fmtMoves.length;
+    const canHide   = this.revealCount > 1;
+    const revBtn    = canReveal ? `<span data-pzact="reveal" style="cursor:pointer;padding:2px 8px;background:#2e1065;border:1px solid #a855f7;border-radius:4px;color:#d8b4fe;font-size:10px">+1 →</span>` : '';
+    const allBtn    = canReveal ? `<span data-pzact="all" style="cursor:pointer;padding:2px 8px;background:#1a3a2a;border:1px solid #22c55e;border-radius:4px;color:#4ade80;font-size:10px;margin-left:4px">Tüm çözüm</span>` : '';
+    const hidBtn    = canHide   ? `<span data-pzact="hide" style="cursor:pointer;padding:2px 8px;background:#1e293b;border:1px solid #334155;border-radius:4px;color:#64748b;font-size:10px;margin-left:4px">↩</span>` : '';
+
+    this.panel.update({
+      status: '♟',
+      html: `
+        ${evalBar}
+        <div style="font-size:9px;color:#7c3aed;text-transform:uppercase;letter-spacing:0.5px;margin-bottom:3px">♟ Bulmaca Çözümü</div>
+        <div style="line-height:2;font-size:12px;margin-bottom:4px">${moveHtml}</div>
+        <div style="display:flex;align-items:center;flex-wrap:wrap;gap:4px">${revBtn}${allBtn}${hidBtn}</div>
+      `,
+      onClick: (e) => {
+        const act = e.target.dataset?.pzact;
+        if (act === 'reveal') { this.revealCount = Math.min(this.revealCount + 1, fmtMoves.length); this._renderPv(); }
+        if (act === 'all')    { this.revealCount = fmtMoves.length; this._renderPv(); }
+        if (act === 'hide')   { this.revealCount = 1; this._renderPv(); }
+      }
+    });
+
+    // Draw arrow for move at current reveal position (player's move = odd indices 0, 2, 4…)
+    const arrowIdx  = this.revealCount - 1;
+    const arrowMove = fmtMoves[arrowIdx];
+    const nextMove  = fmtMoves[arrowIdx + 1] || null;
+    if (arrowMove) {
+      const mv1 = { from: arrowMove.uci.slice(0, 2), to: arrowMove.uci.slice(2, 4), score: this.pvScore };
+      const mv2 = nextMove ? { from: nextMove.uci.slice(0, 2), to: nextMove.uci.slice(2, 4), score: null } : null;
+      this.overlay.render({ bestMove: mv1, eloMove: mv2, weakMove: null, isFlipped, isBlunder: false, isBook: false, mode: 'puzzle' });
+    }
+  }
+
+  stop() {
+    if (this.pollId) { clearTimeout(this.pollId); this.pollId = null; }
+    this.engine.stop();
+    this.overlay.removeSvg();
+    this.panel.remove();
+    this.mounted = false;
+  }
+}
+
 // ─── Bootstrap ───────────────────────────────────────────────────────────────
-let instance = null;
+let instance     = null;
+let puzzleInst   = null;
+
+function isPuzzlePage() {
+  return /\/puzzles(?:\/|$)/.test(location.pathname);
+}
 
 function bootstrap() {
-  if (instance) instance.stop();
-  instance = new ChessX();
-  instance.start();
+  if (instance)   { instance.stop();   instance   = null; }
+  if (puzzleInst) { puzzleInst.stop(); puzzleInst = null; }
+
+  if (isPuzzlePage()) {
+    // Load settings first to check puzzleEnabled
+    chrome.runtime.sendMessage({ type: 'GET_SETTINGS' }, (s) => {
+      const settings = { ...DEFAULT_SETTINGS, ...(s || {}) };
+      if (settings.enabled && settings.puzzleEnabled) {
+        puzzleInst = new PuzzleController();
+        puzzleInst.start();
+      }
+    });
+  } else {
+    instance = new ChessX();
+    instance.start();
+  }
 }
 
 function waitForBoard(cb) {
@@ -31375,6 +31660,7 @@ function waitForBoard(cb) {
 waitForBoard(bootstrap);
 
 function checkNewGame() {
+  if (isPuzzlePage()) return; // puzzle controller handles its own ticks
   if (instance && instance.moveCount > 0) {
     const fen = instance.boardReader.buildFen();
     const isStartPos = fen && fen.startsWith('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR');
