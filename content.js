@@ -30266,6 +30266,27 @@ const OPENING_NAMES = {
 // Time control scaling multipliers
 const TIME_PRESETS = { '1+0': 0.25, '1+1': 0.30, '2+1': 0.45, '3+0': 0.65, '3+2': 0.85 };
 
+// Retry wrapper for sendMessage — service worker may be asleep (MV3)
+function safeSendMessage(msg, cb, retries = 4, delay = 350) {
+  try {
+    chrome.runtime.sendMessage(msg, (response) => {
+      if (chrome.runtime.lastError) {
+        const err = chrome.runtime.lastError.message || '';
+        if (retries > 0 && (err.includes('Receiving end') || err.includes('Could not establish'))) {
+          setTimeout(() => safeSendMessage(msg, cb, retries - 1, delay + 150), delay);
+        } else {
+          cb(null);
+        }
+        return;
+      }
+      cb(response);
+    });
+  } catch (_) {
+    if (retries > 0) setTimeout(() => safeSendMessage(msg, cb, retries - 1, delay + 150), delay);
+    else cb(null);
+  }
+}
+
 // ─── Default settings ─────────────────────────────────────────────────────────
 const DEFAULT_SETTINGS = {
   mode:          'legit',
@@ -30827,14 +30848,23 @@ class EngineWrapper {
   // All CSP restrictions from chess.com are irrelevant there.
   async init() {
     if (this.port) return;
-    this.port = chrome.runtime.connect({ name: 'chessx' });
-    this.port.onMessage.addListener((line) => this._handleLine(line));
+    try {
+      this.port = chrome.runtime.connect({ name: 'chessx' });
+    } catch (_) {
+      setTimeout(() => this.init(), 500 + Math.floor(Math.random() * 200));
+      return;
+    }
+    let connected = false;
+    this.port.onMessage.addListener((line) => { connected = true; this._handleLine(line); });
     this.port.onDisconnect.addListener(() => {
-      this.port         = null;
-      this.ready        = false;
-      this.isSearching  = false;
-      this.phase        = null;
-      setTimeout(() => this.init(), 460 + Math.floor(Math.random() * 100));
+      const wasConnected = connected;
+      this.port        = null;
+      this.ready       = false;
+      this.isSearching = false;
+      this.phase       = null;
+      // If we disconnected immediately (service worker asleep), retry sooner
+      const delay = wasConnected ? 460 + Math.floor(Math.random() * 100) : 300 + Math.floor(Math.random() * 200);
+      setTimeout(() => this.init(), delay);
     });
   }
 
@@ -31006,7 +31036,7 @@ class ChessX {
 
   async loadSettings() {
     return new Promise(resolve => {
-      chrome.runtime.sendMessage({ type: 'GET_SETTINGS' }, (s) => {
+      safeSendMessage({ type: 'GET_SETTINGS' }, (s) => {
         if (s) this.settings = { ...DEFAULT_SETTINGS, ...s };
         resolve();
       });
@@ -31105,7 +31135,7 @@ class ChessX {
       if (detected) {
         this.settings.timePreset = detected;
         this._tcDetectCount = 0;
-        chrome.runtime.sendMessage({ type: 'SET_SETTINGS', settings: this.settings });
+        safeSendMessage({ type: 'SET_SETTINGS', settings: this.settings }, () => {});
       } else if (this._tcDetectCount < 25) {
         this.panel.update({ status: '⌛', html: 'Zaman kontrolü bekleniyor…' });
         return;
@@ -31485,7 +31515,7 @@ class PuzzleController {
 
   async _loadSettings() {
     return new Promise(resolve => {
-      chrome.runtime.sendMessage({ type: 'GET_SETTINGS' }, (s) => {
+      safeSendMessage({ type: 'GET_SETTINGS' }, (s) => {
         if (s) this.settings = { ...DEFAULT_SETTINGS, ...s };
         resolve();
       });
@@ -31632,7 +31662,7 @@ function bootstrap() {
 
   if (isPuzzlePage()) {
     // Load settings first to check puzzleEnabled
-    chrome.runtime.sendMessage({ type: 'GET_SETTINGS' }, (s) => {
+    safeSendMessage({ type: 'GET_SETTINGS' }, (s) => {
       const settings = { ...DEFAULT_SETTINGS, ...(s || {}) };
       if (settings.enabled && settings.puzzleEnabled) {
         puzzleInst = new PuzzleController();

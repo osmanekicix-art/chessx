@@ -16,8 +16,17 @@ let settings = {
   puzzleEnabled: true,
 };
 
+function safeMsg(msg, cb) {
+  try {
+    chrome.runtime.sendMessage(msg, (r) => {
+      if (chrome.runtime.lastError) { /* service worker asleep — ignore */ }
+      if (cb) cb(r);
+    });
+  } catch (_) {}
+}
+
 function saveAndBroadcast() {
-  chrome.runtime.sendMessage({ type: 'SET_SETTINGS', settings });
+  safeMsg({ type: 'SET_SETTINGS', settings });
   chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
     if (tabs[0]) {
       try { chrome.tabs.sendMessage(tabs[0].id, { type: 'SETTINGS_UPDATED', settings }); } catch (e) {}
@@ -60,7 +69,7 @@ function applyUI() {
   blunderVal.textContent = settings.blunderCount === 0 ? '0 (kapalı)' : settings.blunderCount;
 }
 
-chrome.runtime.sendMessage({ type: 'GET_SETTINGS' }, (s) => {
+safeMsg({ type: 'GET_SETTINGS' }, (s) => {
   if (s) settings = { ...settings, ...s };
   applyUI();
 });
